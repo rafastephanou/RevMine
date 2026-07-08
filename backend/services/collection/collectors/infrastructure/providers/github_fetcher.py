@@ -96,59 +96,100 @@ class GitHubCollector:
                     len(collected_prs), total_prs, "Starting collection..."
                 )
 
-            # Process PRs page by page — no full pre-scan needed
             collected_count = len(collected_prs)
             failed_prs = []
-            page = 1
 
-            while True:
-                logger.info(f"Fetching page {page}")
-                prs = self._get_pull_requests_page(page, filters)
+            def _handle_pr_number(number):
+                """Fetch and record a single PR, updating progress. Returns True on success."""
+                nonlocal collected_count
+                if number in collected_prs:
+                    return False
+                try:
+                    pr_data = self._process_pull_request(number)
+                except Exception as e:
+                    logger.warning(f"Skipping PR #{number} due to error: {e}")
+                    failed_prs.append(number)
+                    return False
+                if pr_data:
+                    all_data["pull_requests"].append(pr_data)
+                    collected_count += 1
+                    if progress_callback:
+                        progress_callback(
+                            collected_count,
+                            total_prs,
+                            f"Collected PR #{number}",
+                            pr_data,
+                            all_data,
+                        )
+                    return True
+                return False
 
-                if not prs:
-                    logger.info(f"No more PRs found on page {page}")
-                    break
+            # When a date window is requested, resolve the exact in-window PR
+            # numbers via the Search API instead of walking the whole history.
+            # The pulls endpoint has no date filter, so a past window would
+            # otherwise require paginating every newer PR first.
+            pr_numbers = None
+            if has_date_filter:
+                try:
+                    pr_numbers = self._search_pr_numbers(filters)
+                except Exception as e:
+                    logger.warning(
+                        f"Search-based collection failed, falling back to pagination: {e}"
+                    )
+                    pr_numbers = None
 
-                logger.info(f"Found {len(prs)} PRs on page {page}")
+            if pr_numbers is not None:
+                # Efficient path: process exactly the PRs inside the date window.
+                logger.info(f"Search API returned {len(pr_numbers)} PRs in date window")
+                for number in pr_numbers:
+                    _handle_pr_number(number)
+            else:
+                # Fallback path: paginate the pulls endpoint (newest first).
+                # Used when there is no date filter, or when Search is
+                # unavailable / the window exceeds Search's 1000-result cap.
+                page = 1
+                while True:
+                    logger.info(f"Fetching page {page}")
+                    prs = self._get_pull_requests_page(page, filters)
 
-                for pr in prs:
-                    # Skip already collected PRs (resume support)
-                    if pr['number'] in collected_prs:
-                        continue
+                    if not prs:
+                        logger.info(f"No more PRs found on page {page}")
+                        break
 
-                    # Apply date filter (GitHub API doesn't support date filtering on pulls endpoint)
-                    if has_date_filter:
-                        pr_created = pr.get('created_at', '')
-                        if pr_created:
-                            pr_date = datetime.fromisoformat(pr_created.replace('Z', '+00:00')).date()
-                            if filters.get("start_date") and pr_date < filters["start_date"]:
-                                continue
-                            if filters.get("end_date") and pr_date > filters["end_date"]:
-                                continue
+                    logger.info(f"Found {len(prs)} PRs on page {page}")
 
-                    try:
-                        pr_data = self._process_pull_request(pr['number'])
-                    except Exception as e:
-                        logger.warning(f"Skipping PR #{pr['number']} due to error: {e}")
-                        failed_prs.append(pr['number'])
-                        continue
+                    # PRs are sorted by created date descending (newest first).
+                    # Once we reach a PR older than start_date, every remaining PR
+                    # is also older, so we can stop instead of scanning all history.
+                    stop_pagination = False
 
-                    if pr_data:
-                        all_data["pull_requests"].append(pr_data)
-                        collected_count += 1
+                    for pr in prs:
+                        if pr['number'] in collected_prs:
+                            continue
 
-                        # Update progress with item data for incremental saving
-                        if progress_callback:
-                            progress_callback(
-                                collected_count,
-                                total_prs,
-                                f"Collected PR #{pr['number']}",
-                                pr_data,
-                                all_data
-                            )
+                        # Apply date filter (pulls endpoint can't filter by date).
+                        if has_date_filter:
+                            pr_created = pr.get('created_at', '')
+                            if pr_created:
+                                pr_date = datetime.fromisoformat(pr_created.replace('Z', '+00:00')).date()
+                                # Newer than the window: skip but keep going.
+                                if filters.get("end_date") and pr_date > filters["end_date"]:
+                                    continue
+                                # Older than the window: all remaining are older — stop.
+                                if filters.get("start_date") and pr_date < filters["start_date"]:
+                                    stop_pagination = True
+                                    break
 
-                page += 1
-            
+                        _handle_pr_number(pr['number'])
+
+                    if stop_pagination:
+                        logger.info(
+                            "Reached PRs older than start_date; stopping pagination early."
+                        )
+                        break
+
+                    page += 1
+
             if failed_prs:
                 logger.warning(f"Failed to collect {len(failed_prs)} PRs: {failed_prs}")
 
@@ -295,6 +336,79 @@ class GitHubCollector:
         except Exception as e:
             logger.warning(f"Could not get total PR count via Link header: {e}")
             return 0
+
+    def _search_pr_numbers(self, filters):
+        """Resolve PR numbers within the date window using the Search API.
+
+        Mirrors the search query used for the date-filtered count. Returns a
+        list of PR numbers, or ``None`` to signal the caller to fall back to
+        pulls pagination (Search caps at 1000 results / 10 pages).
+        """
+        query_parts = [f"repo:{self.repo_full_name}", "is:pr"]
+        if self.branch_name:
+            query_parts.append(f"base:{self.branch_name}")
+
+        def _iso(d):
+            return d.isoformat() if hasattr(d, "isoformat") else d
+
+        start = filters.get("start_date")
+        end = filters.get("end_date")
+        if start and end:
+            query_parts.append(f"created:{_iso(start)}..{_iso(end)}")
+        elif start:
+            query_parts.append(f"created:>={_iso(start)}")
+        elif end:
+            query_parts.append(f"created:<={_iso(end)}")
+
+        q = " ".join(query_parts)
+        numbers = []
+        page = 1
+
+        while True:
+            response = self.session.get(
+                f"{self.base_url}/search/issues",
+                params={
+                    "q": q,
+                    "per_page": 100,
+                    "page": page,
+                    "sort": "created",
+                    "order": "desc",
+                },
+                timeout=30,
+            )
+
+            if response.status_code == 401:
+                raise Exception(
+                    "GitHub token invalid or expired. Please update the token in workspace settings."
+                )
+            if response.status_code == 422:
+                # Search rejects windows beyond its 1000-result cap — fall back.
+                logger.warning(
+                    "Search API returned 422 (window likely >1000 results); "
+                    "falling back to pulls pagination."
+                )
+                return None
+            if response.status_code != 200:
+                raise Exception(f"GitHub Search API error: {response.status_code}")
+
+            items = response.json().get("items", [])
+            if not items:
+                break
+
+            numbers.extend(item["number"] for item in items)
+
+            if len(items) < 100:
+                break
+            page += 1
+            if page > 10:
+                # Search hard-caps at 1000 results; larger windows need the
+                # pagination fallback to avoid silently dropping PRs.
+                logger.warning(
+                    "Search API 1000-result cap reached; falling back to pulls pagination."
+                )
+                return None
+
+        return numbers
 
     def _get_pull_requests_page(self, page, filters=None):
         """Get one page of pull requests"""
