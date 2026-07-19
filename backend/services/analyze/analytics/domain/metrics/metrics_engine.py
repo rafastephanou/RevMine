@@ -66,6 +66,7 @@ class MetricsEngine:
             'review_duration': self.analyze_review_duration,
             'approval_time': self.analyze_approval_time,
             'cycle_time': self.analyze_cycle_time,
+            'time_to_accept' : self.analyze_time_to_accept,
             # Kanban (DevOps) metrics
             'kanban_lead_time': self.analyze_kanban_lead_time,
             'kanban_cycle_time': self.analyze_kanban_cycle_time,
@@ -2505,6 +2506,34 @@ class MetricsEngine:
             title='Cycle Time Distribution',
             xlabel='Cycle Time (hours)',
         )
+    
+    def analyze_time_to_accept(self, df, analysis):
+        """
+        Time To Accept - hours from PR creation to acceptance.
+        Sum of pickup_time and approval_time
+        Requires columns: pickup_time, approval_time
+        """
+
+        for col in ('pickup_time', 'approval_time'):
+            if col not in df.columns:
+                raise ValueError(
+                    f"Column '{col}' not found in dataset. "
+                    f"Re-collect your data to include code-review time metrics."
+                )
+            
+        df = df.copy()
+        df['time_to_accept'] = (
+            pd.to_numeric(df['pickup_time'], errors='coerce') 
+            + pd.to_numeric(df['approval_time'], errors='coerce')
+        )
+
+        return self._analyze_time_histogram(
+            df, analysis,
+            col_name= 'time_to_accept',
+            title='Time To Accept Distribution',
+            xlabel="Time To Accept (hours)",
+        )
+
 
     # ==================== DevOps helpers ====================
 
